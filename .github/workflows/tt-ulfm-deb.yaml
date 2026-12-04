@@ -1,0 +1,131 @@
+name: "TT: ULFM Open MPI .deb"
+
+# Tenstorrent packaging; not part of upstream Open MPI.
+#
+# Builds the .deb of the ULFM Open MPI (with UCX) that tt-metal links against,
+# for bare-metal hosts, and optionally attaches it to a release. What gets
+# built is pinned at the top of .github/scripts/tt-build-ulfm-deb.sh: change it
+# there, in a pull request.
+#
+#   pull_request       builds and verifies when the packaging files change.
+#   workflow_dispatch  builds and verifies; with release_tag set, on the default
+#                      branch, also uploads the package to that release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing release to attach the package to, e.g. v5.0.7. Empty: build and verify only."
+        type: string
+        default: ""
+      runner:
+        description: "Runner for the build. The tt-gh-* runner needs this repository in its runner group."
+        type: choice
+        default: ubuntu-22.04
+        options:
+          - ubuntu-22.04
+          - tt-gh-linux-16-core-2204
+  pull_request:
+    paths:
+      - .github/workflows/tt-ulfm-deb.yaml
+      - .github/scripts/tt-build-ulfm-deb.sh
+      - .github/scripts/tt-verify-ulfm-deb.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tt-ulfm-deb-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build
+    runs-on: ${{ inputs.runner || 'ubuntu-22.04' }}
+    # The oldest Ubuntu the package has to install on. The build runs in the
+    # container, not on the runner's own image.
+    container: ubuntu:22.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out the packaging scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the package
+        run: bash .github/scripts/tt-build-ulfm-deb.sh
+
+      - name: Summarize
+        run: |
+          deb=(dist/*.deb)
+          {
+            echo "### $(dpkg-deb -f "${deb[0]}" Package) $(dpkg-deb -f "${deb[0]}" Version)"
+            echo
+            echo '```'
+            cat dist/*.sha256
+            echo
+            echo "Depends: $(dpkg-deb -f "${deb[0]}" Depends)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ulfm-deb
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  verify:
+    name: Verify on a clean Ubuntu
+    needs: build
+    runs-on: ubuntu-22.04
+    # A fresh container: nothing from the build is present, so the package has
+    # to bring or declare everything it needs.
+    container: ubuntu:22.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the packaging scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ulfm-deb
+          path: dist
+
+      - name: Install and check the package
+        run: bash .github/scripts/tt-verify-ulfm-deb.sh dist/*.deb
+
+  publish:
+    name: Attach to the release
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Only publish what is on the default branch
+        if: github.ref_name != github.event.repository.default_branch
+        run: |
+          echo "::error::Run from ${{ github.event.repository.default_branch }} to publish; this run is on ${GITHUB_REF_NAME}."
+          exit 1
+
+      - name: Download the package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ulfm-deb
+          path: dist
+
+      # No --clobber: an asset that is already published is never replaced.
+      # Bump PKG_REVISION in the build script instead.
+      - name: Upload to the release
+        run: |
+          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" > /dev/null
+          gh release upload "${RELEASE_TAG}" dist/*.deb dist/*.sha256 --repo "${GITHUB_REPOSITORY}"
